@@ -36,6 +36,9 @@ var (
 	ffmpegTimeout       = 120 * time.Second
 	fetchTimeout        = 15 * time.Second
 	maxInputBytes int64 = 20 << 20
+	// shutdownTimeout é quanto o servidor espera as requisições em andamento
+	// depois do SIGTERM. Deve caber no terminationGracePeriodSeconds do pod.
+	shutdownTimeout = 30 * time.Second
 )
 
 const cgroupCPUMaxPath = "/sys/fs/cgroup/cpu.max"
@@ -53,6 +56,7 @@ func loadLimits() {
 
 	ffmpegTimeout = envDuration("FFMPEG_TIMEOUT", ffmpegTimeout)
 	fetchTimeout = envDuration("FETCH_TIMEOUT", fetchTimeout)
+	shutdownTimeout = envDuration("SHUTDOWN_TIMEOUT", shutdownTimeout)
 	httpClient.Timeout = fetchTimeout
 
 	if v := os.Getenv("MAX_INPUT_MB"); v != "" {
@@ -63,8 +67,8 @@ func loadLimits() {
 		}
 	}
 
-	fmt.Printf("Limits: ffmpeg concurrency=%d (0 = unlimited), ffmpeg timeout=%s, fetch timeout=%s, max input=%d MB\n",
-		concurrency, ffmpegTimeout, fetchTimeout, maxInputBytes>>20)
+	fmt.Printf("Limits: ffmpeg concurrency=%d (0 = unlimited), ffmpeg timeout=%s, fetch timeout=%s, max input=%d MB, shutdown timeout=%s\n",
+		concurrency, ffmpegTimeout, fetchTimeout, maxInputBytes>>20, shutdownTimeout)
 }
 
 func envDuration(name string, def time.Duration) time.Duration {

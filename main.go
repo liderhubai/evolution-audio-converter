@@ -13,10 +13,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cors"
@@ -779,8 +781,44 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+
+	// SIGTERM chega quando o cluster tira o pod (scale down, deploy).
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	if err := serve(ctx, srv, shutdownTimeout); err != nil {
 		fmt.Printf("Server error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// serve atende até ctx acabar e então desliga de forma graciosa: para de
+// aceitar conexões e espera as conversões em andamento por até timeout.
+// Passado o prazo, fecha as conexões que sobraram; o ctx dessas requisições é
+// cancelado e o ffmpeg delas morre junto.
+func serve(ctx context.Context, srv *http.Server, timeout time.Duration) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+
+	fmt.Printf("Shutting down, waiting up to %s for requests in progress\n", timeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Printf("Shutdown timed out, closing remaining connections: %v\n", err)
+		srv.Close()
+		return nil
+	}
+	fmt.Println("Shutdown complete")
+	return nil
 }
