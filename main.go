@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,29 +13,28 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
-	"os/exec"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
-
+	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/joho/godotenv"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 var (
-	apiKey     string
-	httpClient = &http.Client{}
-	bufferPool = sync.Pool{
-		New: func() interface{} {
-			return new(bytes.Buffer)
-		},
-	}
+	apiKey string
+	// httpClient baixa a `url` recebida. O timeout vem de FETCH_TIMEOUT.
+	httpClient = &http.Client{Timeout: fetchTimeout}
+	// apiClient fala com OpenAI e Groq.
+	apiClient                    = &http.Client{Timeout: 60 * time.Second}
 	allowedOrigins               []string
 	enableTranscription          bool
 	transcriptionProvider        string
@@ -52,7 +52,10 @@ var (
 	s3URLExpiration              time.Duration
 )
 
-func init() {
+// ffmpegDurationRe lê a duração da entrada no cabeçalho do ffmpeg.
+var ffmpegDurationRe = regexp.MustCompile(`Duration: (\d+):(\d+):(\d+\.\d+)`)
+
+func loadConfig() {
 	devMode := flag.Bool("dev", false, "Run in development mode")
 	flag.Parse()
 
@@ -64,6 +67,8 @@ func init() {
 			fmt.Println(".env file loaded successfully")
 		}
 	}
+
+	loadLimits()
 
 	apiKey = os.Getenv("API_KEY")
 	if apiKey == "" {
@@ -149,7 +154,7 @@ func validateAPIKey(c *gin.Context) bool {
 		return false
 	}
 
-	if requestApiKey != apiKey {
+	if subtle.ConstantTimeCompare([]byte(requestApiKey), []byte(apiKey)) != 1 {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid API_KEY"})
 		return false
 	}
@@ -157,114 +162,35 @@ func validateAPIKey(c *gin.Context) bool {
 	return true
 }
 
-func convertAudio(inputData []byte, format string) ([]byte, int, error) {
-	var cmd *exec.Cmd
-
+// videoArgs devolve os argumentos de codificação de cada formato de vídeo.
+func videoArgs(format string) []string {
 	switch format {
-	case "mp4":
-		// Special handling for MP4
-		cmd = exec.Command("ffmpeg", "-i", "pipe:0",
-			"-vn",
-			"-c:a",
-			"aac",
-			"-b:a", "128k",
-			"-f", "adts",
-			"pipe:1",
-		)
-	default:
-		// Any other audio format (e.g., .oga, .ogg, .mp3, .mp4, .m4a, .wav, etc.)
-		cmd = exec.Command("ffmpeg", "-i", "pipe:0",
-			"-f",
-			"ogg",
-			"-vn",
-			"-c:a",
-			"libopus",
-			"-avoid_negative_ts",
-			"make_zero",
-			"-b:a",
-			"128k",
-			"-ar",
-			"48000",
-			"-ac",
-			"1",
-			"-write_xing",
-			"0",
-			"-compression_level",
-			"10",
-			"-application",
-			"voip",
-			"-fflags",
-			"+bitexact",
-			"-flags",
-			"+bitexact",
-			"-id3v2_version",
-			"0",
-			"-map_metadata",
-			"-1",
-			"-map_chapters",
-			"-1",
-			"-write_bext",
-			"0",
-			"pipe:1",
-		)
+	case "webm":
+		return []string{
+			"-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0",
+			"-row-mt", "1", "-deadline", "good", "-cpu-used", "5",
+			"-c:a", "libopus", "-b:a", "128k",
+			"-pix_fmt", "yuv420p",
+		}
+	case "avi":
+		return []string{
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+			"-c:a", "mp3", "-b:a", "128k",
+			"-pix_fmt", "yuv420p",
+		}
+	default: // mp4
+		return []string{
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+			"-c:a", "aac", "-b:a", "128k",
+			"-movflags", "+faststart",
+			"-pix_fmt", "yuv420p",
+		}
 	}
-	outBuffer := bufferPool.Get().(*bytes.Buffer)
-	errBuffer := bufferPool.Get().(*bytes.Buffer)
-	defer bufferPool.Put(outBuffer)
-	defer bufferPool.Put(errBuffer)
-
-	outBuffer.Reset()
-	errBuffer.Reset()
-
-	cmd.Stdin = bytes.NewReader(inputData)
-	cmd.Stdout = outBuffer
-	cmd.Stderr = errBuffer
-
-	err := cmd.Run()
-	if err != nil {
-		return nil, 0, fmt.Errorf("error during conversion: %v, details: %s", err, errBuffer.String())
-	}
-
-	convertedData := make([]byte, outBuffer.Len())
-	copy(convertedData, outBuffer.Bytes())
-
-	// Parsing da duração
-	outputText := errBuffer.String()
-	splitTime := strings.Split(outputText, "time=")
-
-	if len(splitTime) < 2 {
-		return nil, 0, errors.New("duração não encontrada")
-	}
-
-	re := regexp.MustCompile(`(\d+):(\d+):(\d+\.\d+)`)
-	matches := re.FindStringSubmatch(splitTime[2])
-	if len(matches) != 4 {
-		return nil, 0, errors.New("formato de duração não encontrado")
-	}
-
-	hours, _ := strconv.ParseFloat(matches[1], 64)
-	minutes, _ := strconv.ParseFloat(matches[2], 64)
-	seconds, _ := strconv.ParseFloat(matches[3], 64)
-	duration := int(hours*3600 + minutes*60 + seconds)
-
-	return convertedData, duration, nil
 }
 
-func convertVideo(inputData []byte, format string) ([]byte, int, error) {
-	// Create temporary input file - vídeos são mais complexos e FFmpeg precisa analisar completamente
-	tempInputFile, err := os.CreateTemp("", "video-input-*")
-	if err != nil {
-		return nil, 0, fmt.Errorf("error creating temp input file: %v", err)
-	}
-	defer os.Remove(tempInputFile.Name())
-
-	// Write input data to temp file
-	if _, err := tempInputFile.Write(inputData); err != nil {
-		return nil, 0, fmt.Errorf("error writing to temp input file: %v", err)
-	}
-	tempInputFile.Close()
-
-	// Create temporary output file
+func convertVideo(ctx context.Context, inputPath string, format string) ([]byte, int, error) {
+	// A saída vai para arquivo: o +faststart do mp4 precisa voltar no arquivo
+	// para mover o índice.
 	tempOutputFile, err := os.CreateTemp("", "video-output-*."+format)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error creating temp output file: %v", err)
@@ -272,135 +198,59 @@ func convertVideo(inputData []byte, format string) ([]byte, int, error) {
 	defer os.Remove(tempOutputFile.Name())
 	tempOutputFile.Close()
 
-	var cmd *exec.Cmd
-
-	switch format {
-	case "mp4":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-analyzeduration", "100000000",
-			"-probesize", "100000000",
-			"-i", tempInputFile.Name(),
-			"-c:v", "libx264",
-			"-preset", "medium",
-			"-crf", "23",
-			"-c:a", "aac",
-			"-b:a", "128k",
-			"-movflags", "+faststart",
-			"-pix_fmt", "yuv420p",
-			"-max_muxing_queue_size", "9999",
-			tempOutputFile.Name(),
-		)
-	case "webm":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-analyzeduration", "100000000",
-			"-probesize", "100000000",
-			"-i", tempInputFile.Name(),
-			"-c:v", "libvpx-vp9",
-			"-crf", "30",
-			"-b:v", "0",
-			"-c:a", "libopus",
-			"-b:a", "128k",
-			"-pix_fmt", "yuv420p",
-			"-max_muxing_queue_size", "9999",
-			tempOutputFile.Name(),
-		)
-	case "avi":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-analyzeduration", "100000000",
-			"-probesize", "100000000",
-			"-i", tempInputFile.Name(),
-			"-c:v", "libx264",
-			"-crf", "23",
-			"-c:a", "mp3",
-			"-b:a", "128k",
-			"-pix_fmt", "yuv420p",
-			"-max_muxing_queue_size", "9999",
-			tempOutputFile.Name(),
-		)
-	default:
-		// Default to mp4
-		cmd = exec.Command("ffmpeg", "-y",
-			"-analyzeduration", "100000000",
-			"-probesize", "100000000",
-			"-i", tempInputFile.Name(),
-			"-c:v", "libx264",
-			"-preset", "medium",
-			"-crf", "23",
-			"-c:a", "aac",
-			"-b:a", "128k",
-			"-movflags", "+faststart",
-			"-pix_fmt", "yuv420p",
-			"-max_muxing_queue_size", "9999",
-			tempOutputFile.Name(),
-		)
+	args := []string{"-y", "-nostdin",
+		"-analyzeduration", "100000000",
+		"-probesize", "100000000",
+		"-i", inputPath,
 	}
+	args = append(args, videoArgs(format)...)
+	args = append(args, "-max_muxing_queue_size", "9999", tempOutputFile.Name())
 
-	errBuffer := bufferPool.Get().(*bytes.Buffer)
-	defer bufferPool.Put(errBuffer)
-	errBuffer.Reset()
-
-	cmd.Stderr = errBuffer
-
-	err = cmd.Run()
+	stderr, err := runFFmpeg(ctx, args, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("error during video conversion: %v, details: %s", err, errBuffer.String())
+		return nil, 0, conversionFailure("video", err, stderr)
 	}
 
-	// Read the converted file
 	convertedData, err := os.ReadFile(tempOutputFile.Name())
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading converted file: %v", err)
 	}
 
-	// Parse duration from ffmpeg output
-	outputText := errBuffer.String()
-	var duration int
-
-	// Try to extract duration from Duration line first
-	if strings.Contains(outputText, "Duration:") {
-		re := regexp.MustCompile(`Duration: (\d+):(\d+):(\d+\.\d+)`)
-		matches := re.FindStringSubmatch(outputText)
-		if len(matches) == 4 {
-			hours, _ := strconv.ParseFloat(matches[1], 64)
-			minutes, _ := strconv.ParseFloat(matches[2], 64)
-			seconds, _ := strconv.ParseFloat(matches[3], 64)
-			duration = int(hours*3600 + minutes*60 + seconds)
-		}
-	}
-
-	// Fallback to time= extraction if Duration not found
-	if duration == 0 {
-		splitTime := strings.Split(outputText, "time=")
-		if len(splitTime) >= 2 {
-			re := regexp.MustCompile(`(\d+):(\d+):(\d+\.\d+)`)
-			matches := re.FindStringSubmatch(splitTime[len(splitTime)-1])
-			if len(matches) == 4 {
-				hours, _ := strconv.ParseFloat(matches[1], 64)
-				minutes, _ := strconv.ParseFloat(matches[2], 64)
-				seconds, _ := strconv.ParseFloat(matches[3], 64)
-				duration = int(hours*3600 + minutes*60 + seconds)
-			}
-		}
-	}
-
-	return convertedData, duration, nil
+	return convertedData, videoDuration(stderr), nil
 }
 
-func convertImage(inputData []byte, format string) ([]byte, error) {
-	// Create temporary input file - para maior compatibilidade com formatos de imagem diversos
-	tempInputFile, err := os.CreateTemp("", "image-input-*")
-	if err != nil {
-		return nil, fmt.Errorf("error creating temp input file: %v", err)
+// videoDuration lê a duração do cabeçalho `Duration:` e, sem ele, do último
+// `time=` do progresso.
+func videoDuration(stderr string) int {
+	if m := ffmpegDurationRe.FindStringSubmatch(stderr); len(m) == 4 {
+		hours, _ := strconv.ParseFloat(m[1], 64)
+		minutes, _ := strconv.ParseFloat(m[2], 64)
+		seconds, _ := strconv.ParseFloat(m[3], 64)
+		if d := int(hours*3600 + minutes*60 + seconds); d > 0 {
+			return d
+		}
 	}
-	defer os.Remove(tempInputFile.Name())
+	seconds, _ := parseFFmpegDuration(stderr)
+	return int(seconds)
+}
 
-	// Write input data to temp file
-	if _, err := tempInputFile.Write(inputData); err != nil {
-		return nil, fmt.Errorf("error writing to temp input file: %v", err)
+// imageArgs devolve os argumentos de codificação de cada formato de imagem.
+func imageArgs(format string) []string {
+	switch format {
+	case "png":
+		return []string{"-vcodec", "png", "-pix_fmt", "rgba"}
+	case "webp":
+		return []string{"-c:v", "libwebp", "-quality", "80", "-pix_fmt", "yuva420p"}
+	case "gif":
+		// A paleta precisa da imagem duas vezes (gerar e aplicar): split num
+		// filtergraph complexo. Com -vf o ffmpeg recusa as duas entradas.
+		return []string{"-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1"}
+	default: // jpg, jpeg
+		return []string{"-q:v", "2", "-vcodec", "mjpeg", "-pix_fmt", "yuvj420p"}
 	}
-	tempInputFile.Close()
+}
 
-	// Create temporary output file
+func convertImage(ctx context.Context, inputPath string, format string) ([]byte, error) {
 	outputExt := format
 	if format == "jpg" {
 		outputExt = "jpeg"
@@ -412,61 +262,15 @@ func convertImage(inputData []byte, format string) ([]byte, error) {
 	defer os.Remove(tempOutputFile.Name())
 	tempOutputFile.Close()
 
-	var cmd *exec.Cmd
+	args := []string{"-y", "-nostdin", "-i", inputPath}
+	args = append(args, imageArgs(format)...)
+	args = append(args, tempOutputFile.Name())
 
-	switch format {
-	case "jpg", "jpeg":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-i", tempInputFile.Name(),
-			"-q:v", "2",
-			"-vcodec", "mjpeg",
-			"-pix_fmt", "yuvj420p",
-			tempOutputFile.Name(),
-		)
-	case "png":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-i", tempInputFile.Name(),
-			"-vcodec", "png",
-			"-pix_fmt", "rgba",
-			tempOutputFile.Name(),
-		)
-	case "webp":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-i", tempInputFile.Name(),
-			"-c:v", "libwebp",
-			"-quality", "80",
-			"-pix_fmt", "yuva420p",
-			tempOutputFile.Name(),
-		)
-	case "gif":
-		cmd = exec.Command("ffmpeg", "-y",
-			"-i", tempInputFile.Name(),
-			"-vf", "palettegen=stats_mode=single[palette];[0:v][palette]paletteuse=new=1",
-			tempOutputFile.Name(),
-		)
-	default:
-		// Default to jpeg
-		cmd = exec.Command("ffmpeg", "-y",
-			"-i", tempInputFile.Name(),
-			"-q:v", "2",
-			"-vcodec", "mjpeg",
-			"-pix_fmt", "yuvj420p",
-			tempOutputFile.Name(),
-		)
-	}
-
-	errBuffer := bufferPool.Get().(*bytes.Buffer)
-	defer bufferPool.Put(errBuffer)
-	errBuffer.Reset()
-
-	cmd.Stderr = errBuffer
-
-	err = cmd.Run()
+	stderr, err := runFFmpeg(ctx, args, nil)
 	if err != nil {
-		return nil, fmt.Errorf("error during image conversion: %v, details: %s", err, errBuffer.String())
+		return nil, conversionFailure("image", err, stderr)
 	}
 
-	// Read the converted file
 	convertedData, err := os.ReadFile(tempOutputFile.Name())
 	if err != nil {
 		return nil, fmt.Errorf("error reading converted file: %v", err)
@@ -475,33 +279,120 @@ func convertImage(inputData []byte, format string) ([]byte, error) {
 	return convertedData, nil
 }
 
-func fetchAudioFromURL(url string) ([]byte, error) {
-	resp, err := httpClient.Get(url)
+// conversionFailure mantém timeout e cliente desconectado marcados (504/499);
+// o resto de vídeo e imagem segue como 500.
+func conversionFailure(kind string, err error, stderr string) error {
+	if errors.Is(err, errConversionTimeout) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("error during %s conversion: %v, details: %s", kind, err, stderrTail(stderr))
+}
+
+// fetchToFile baixa a `url` para w, até MAX_INPUT_MB.
+func fetchToFile(ctx context.Context, url string, w io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("%w: %v", errSourceFetch, err)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errSourceFetch, err)
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	// Sem isto, um 403 de URL vencida virava "áudio" e chegava ao ffmpeg.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("%w: status %d", errSourceFetch, resp.StatusCode)
+	}
+	if resp.ContentLength > maxInputBytes {
+		return tooLargeError()
+	}
+
+	if err := copyLimited(w, resp.Body); err != nil {
+		if errors.Is(err, errInputTooLarge) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", errSourceFetch, err)
+	}
+	return nil
 }
 
-func getInputData(c *gin.Context) ([]byte, error) {
-	if file, _, err := c.Request.FormFile("file"); err == nil {
-		return io.ReadAll(file)
+// inputErrorStatus: arquivo grande demais é 413; falha ao baixar a URL é
+// transitória (502); o resto é pedido mal formado (400).
+func inputErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errInputTooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, errSourceFetch):
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadRequest
+	}
+}
+
+// saveInput grava a entrada (file, base64 ou url) num arquivo temporário, sem
+// passar o conteúdo inteiro pela memória. Quem chama deve rodar cleanup.
+func saveInput(c *gin.Context) (string, func(), error) {
+	tmp, err := os.CreateTemp("", "input-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("error creating temp input file: %v", err)
+	}
+	cleanup := func() { os.Remove(tmp.Name()) }
+
+	err = writeInput(c, tmp)
+	if closeErr := tmp.Close(); err == nil && closeErr != nil {
+		err = fmt.Errorf("error writing temp input file: %v", closeErr)
+	}
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return tmp.Name(), cleanup, nil
+}
+
+func writeInput(c *gin.Context, w io.Writer) error {
+	// Lê o form aqui para ver o erro: o gin engole o "body too large" e o
+	// pedido viraria "no file" (400).
+	if err := c.Request.ParseMultipartForm(multipartMemory); err != nil &&
+		!errors.Is(err, http.ErrNotMultipart) {
+		if isBodyTooLarge(err) {
+			return tooLargeError()
+		}
+		return fmt.Errorf("invalid form: %v", err)
+	}
+
+	if fh, err := c.FormFile("file"); err == nil {
+		if fh.Size > maxInputBytes {
+			return tooLargeError()
+		}
+		f, err := fh.Open()
+		if err != nil {
+			return fmt.Errorf("error opening uploaded file: %v", err)
+		}
+		defer f.Close()
+		return copyLimited(w, f)
 	}
 
 	if base64Data := c.PostForm("base64"); base64Data != "" {
-		return base64.StdEncoding.DecodeString(base64Data)
+		err := copyLimited(w, base64.NewDecoder(base64.StdEncoding, strings.NewReader(base64Data)))
+		if err != nil && !errors.Is(err, errInputTooLarge) {
+			return fmt.Errorf("invalid base64: %v", err)
+		}
+		return err
 	}
 
 	if url := c.PostForm("url"); url != "" {
-		return fetchAudioFromURL(url)
+		return fetchToFile(c.Request.Context(), url, w)
 	}
 
-	return nil, errors.New("no file, base64 or URL provided")
+	return errors.New("no file, base64 or URL provided")
 }
 
-func transcribeAudio(audioData []byte, language string) (string, error) {
+// multipartMemory é quanto do form multipart fica em memória antes de o Go
+// passar para disco. Igual ao padrão do gin.
+const multipartMemory = 32 << 20
+
+func transcribeAudio(ctx context.Context, audioData []byte, filename string, language string) (string, error) {
 	if !enableTranscription {
 		return "", errors.New("transcription is not enabled")
 	}
@@ -513,78 +404,68 @@ func transcribeAudio(audioData []byte, language string) (string, error) {
 
 	switch transcriptionProvider {
 	case "openai":
-		return transcribeWithOpenAI(audioData, language)
+		if openaiAPIKey == "" {
+			return "", errors.New("OpenAI API key not configured")
+		}
+		return transcribeWhisper(ctx, "OpenAI", "https://api.openai.com/v1/audio/transcriptions", openaiAPIKey,
+			[][2]string{{"model", "whisper-1"}, {"language", language}},
+			audioData, filename)
 	case "groq":
-		return transcribeWithGroq(audioData, language)
+		if groqAPIKey == "" {
+			return "", errors.New("Groq API key not configured")
+		}
+		return transcribeWhisper(ctx, "Groq", "https://api.groq.com/openai/v1/audio/transcriptions", groqAPIKey,
+			[][2]string{
+				{"model", "whisper-large-v3-turbo"}, // modelo mais rápido e com bom custo-benefício
+				{"language", language},
+				{"response_format", "json"},
+				{"temperature", "0.0"}, // mais preciso
+			},
+			audioData, filename)
 	default:
 		return "", errors.New("invalid transcription provider")
 	}
 }
 
-func transcribeWithOpenAI(audioData []byte, language string) (string, error) {
-	if openaiAPIKey == "" {
-		return "", errors.New("OpenAI API key not configured")
-	}
-
-	// Se nenhum idioma foi especificado, use o padrão
-	if language == "" {
-		language = defaultTranscriptionLanguage
-	}
-
-	// Salvar temporariamente o arquivo
-	tempFile, err := os.CreateTemp("", "audio-*.ogg")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tempFile.Name())
-
-	if _, err := tempFile.Write(audioData); err != nil {
-		return "", err
-	}
-	tempFile.Close()
-
-	url := "https://api.openai.com/v1/audio/transcriptions"
+// transcribeWhisper envia o áudio para uma API compatível com a de
+// transcrição da OpenAI. Campos com valor vazio não são enviados.
+func transcribeWhisper(ctx context.Context, provider, endpoint, key string, fields [][2]string, audioData []byte, filename string) (string, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
 
-	// Adicionar o arquivo
-	file, err := os.Open(tempFile.Name())
+	// A API detecta o formato pela extensão do nome do arquivo.
+	part, err := writer.CreateFormFile("file", filename)
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
-
-	part, err := writer.CreateFormFile("file", "audio.ogg")
-	if err != nil {
+	if _, err := part.Write(audioData); err != nil {
 		return "", err
 	}
-	io.Copy(part, file)
-
-	// Adicionar modelo e idioma
-	writer.WriteField("model", "whisper-1")
-	if language != "" {
-		writer.WriteField("language", language)
+	for _, f := range fields {
+		if f[1] != "" {
+			writer.WriteField(f[0], f[1])
+		}
 	}
-
-	writer.Close()
-
-	req, err := http.NewRequest("POST", url, body)
-	if err != nil {
+	if err := writer.Close(); err != nil {
 		return "", err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+openaiAPIKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := apiClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("erro na API OpenAI (status %d): %s", resp.StatusCode, string(bodyBytes))
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("erro na API %s (status %d): %s", provider, resp.StatusCode, string(bodyBytes))
 	}
 
 	var result struct {
@@ -597,110 +478,34 @@ func transcribeWithOpenAI(audioData []byte, language string) (string, error) {
 	return result.Text, nil
 }
 
-func transcribeWithGroq(audioData []byte, language string) (string, error) {
-	if groqAPIKey == "" {
-		return "", errors.New("Groq API key not configured")
-	}
-
-	// Se nenhum idioma foi especificado, use o padrão
-	if language == "" {
-		language = defaultTranscriptionLanguage
-	}
-
-	// Salvar temporariamente o arquivo
-	tempFile, err := os.CreateTemp("", "audio-*.ogg")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tempFile.Name())
-
-	if _, err := tempFile.Write(audioData); err != nil {
-		return "", err
-	}
-	tempFile.Close()
-
-	url := "https://api.groq.com/openai/v1/audio/transcriptions"
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	// Adicionar o arquivo
-	file, err := os.Open(tempFile.Name())
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	part, err := writer.CreateFormFile("file", "audio.ogg")
-	if err != nil {
-		return "", err
-	}
-	io.Copy(part, file)
-
-	// Adicionar modelo e configurações
-	writer.WriteField("model", "whisper-large-v3-turbo") // modelo mais rápido e com bom custo-benefício
-	if language != "" {
-		writer.WriteField("language", language)
-	}
-	writer.WriteField("response_format", "json")
-	writer.WriteField("temperature", "0.0") // mais preciso
-
-	writer.Close()
-
-	req, err := http.NewRequest("POST", url, body)
-	if err != nil {
-		return "", err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+groqAPIKey)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("erro na API Groq (status %d): %s", resp.StatusCode, string(bodyBytes))
-	}
-
-	var result struct {
-		Text string `json:"text"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
-	}
-
-	return result.Text, nil
-}
-
-func uploadToS3(data []byte, format string, mediaType string) (string, error) {
+func uploadToS3(ctx context.Context, data []byte, format string, mediaType string, contentTypeOverride ...string) (string, error) {
 	if !enableS3Storage || s3Client == nil {
 		return "", errors.New("S3 storage is not enabled or properly configured")
 	}
 
-	// Generate unique filename
-	filename := fmt.Sprintf("%d.%s", time.Now().UnixNano(), format)
-	
-	// Determine content type based on media type and format
+	// UUID: único mesmo com requisições simultâneas e impossível de adivinhar.
+	filename := fmt.Sprintf("%s.%s", uuid.NewString(), format)
+
 	var contentType string
-	switch mediaType {
-	case "video":
-		contentType = fmt.Sprintf("video/%s", format)
-	case "image":
-		if format == "jpg" {
-			contentType = "image/jpeg"
-		} else {
-			contentType = fmt.Sprintf("image/%s", format)
+	if len(contentTypeOverride) > 0 && contentTypeOverride[0] != "" {
+		contentType = contentTypeOverride[0]
+	} else {
+		switch mediaType {
+		case "video":
+			contentType = fmt.Sprintf("video/%s", format)
+		case "image":
+			if format == "jpg" {
+				contentType = "image/jpeg"
+			} else {
+				contentType = fmt.Sprintf("image/%s", format)
+			}
+		default: // audio
+			contentType = fmt.Sprintf("audio/%s", format)
 		}
-	default: // audio
-		contentType = fmt.Sprintf("audio/%s", format)
 	}
 
-	// Upload to S3
 	_, err := s3Client.PutObject(
-		context.Background(),
+		ctx,
 		s3BucketName,
 		filename,
 		bytes.NewReader(data),
@@ -711,14 +516,7 @@ func uploadToS3(data []byte, format string, mediaType string) (string, error) {
 		return "", fmt.Errorf("error uploading to S3: %v", err)
 	}
 
-	// Generate presigned URL
-	url, err := s3Client.PresignedGetObject(
-		context.Background(),
-		s3BucketName,
-		filename,
-		s3URLExpiration,
-		nil,
-	)
+	url, err := s3Client.PresignedGetObject(ctx, s3BucketName, filename, s3URLExpiration, nil)
 	if err != nil {
 		return "", fmt.Errorf("error generating presigned URL: %v", err)
 	}
@@ -731,106 +529,100 @@ func processAudio(c *gin.Context) {
 		return
 	}
 
-	inputData, err := getInputData(c)
+	inputPath, cleanup, err := saveInput(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(inputErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
+	defer cleanup()
 
 	format := c.DefaultPostForm("format", "ogg")
+	ctx := c.Request.Context()
 
-	convertedData, duration, err := convertAudio(inputData, format)
+	convertedData, duration, info, err := convertAudio(ctx, inputPath, format)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		fmt.Printf("Audio conversion failed (format=%s): %v\n", format, err)
+		c.JSON(audioErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
 	response := gin.H{
 		"duration": duration,
-		"format":   format,
+		"format":   info.Key,
 	}
 
-	// Handle S3 upload if enabled
+	// Upload e transcrição não dependem um do outro: rodam em paralelo.
+	var (
+		wg                 sync.WaitGroup
+		s3URL, transcript  string
+		s3Err, transcrErr  error
+		wantTranscription  = c.DefaultPostForm("transcribe", "false") == "true"
+		transcriptLanguage = c.DefaultPostForm("language", "")
+	)
 	if enableS3Storage {
-		url, err := uploadToS3(convertedData, format, "audio")
-		if err != nil {
-			fmt.Printf("Error uploading to S3: %v\n", err)
-			// Fallback to base64 if S3 upload fails
-			response["audio"] = base64.StdEncoding.EncodeToString(convertedData)
-		} else {
-			response["url"] = url
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s3URL, s3Err = uploadToS3(ctx, convertedData, info.Ext, "audio", info.MIME)
+		}()
+	}
+	if wantTranscription {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			transcript, transcrErr = transcribeAudio(ctx, convertedData, "audio."+info.Ext, transcriptLanguage)
+		}()
+	}
+	wg.Wait()
+
+	if enableS3Storage && s3Err == nil {
+		response["url"] = s3URL
 	} else {
+		if s3Err != nil {
+			// Fallback to base64 if S3 upload fails
+			fmt.Printf("Error uploading to S3: %v\n", s3Err)
+		}
 		response["audio"] = base64.StdEncoding.EncodeToString(convertedData)
 	}
 
-	// Handle transcription if requested
-	if c.DefaultPostForm("transcribe", "false") == "true" {
-		language := c.DefaultPostForm("language", "")
-		transcription, err := transcribeAudio(convertedData, language)
-		if err != nil {
-			fmt.Printf("Error in transcription: %v\n", err)
+	if wantTranscription {
+		if transcrErr != nil {
+			fmt.Printf("Error in transcription: %v\n", transcrErr)
 		} else {
-			response["transcription"] = transcription
+			response["transcription"] = transcript
 		}
 	}
 
 	c.JSON(http.StatusOK, response)
 }
 
-func validateOrigin(origin string) bool {
-	fmt.Printf("Validating origin: %s\n", origin)
-	fmt.Printf("Allowed origins: %v\n", allowedOrigins)
-
-	if len(allowedOrigins) == 0 {
-		return true
+func processAudioBinary(c *gin.Context) {
+	if !validateAPIKey(c) {
+		return
 	}
 
-	if origin == "" {
-		return true
+	inputPath, cleanup, err := saveInput(c)
+	if err != nil {
+		c.JSON(inputErrorStatus(err), gin.H{"error": err.Error()})
+		return
+	}
+	defer cleanup()
+
+	format := c.DefaultPostForm("format", "ogg")
+	convertedData, duration, info, err := convertAudio(c.Request.Context(), inputPath, format)
+	if err != nil {
+		fmt.Printf("Audio conversion failed (format=%s): %v\n", format, err)
+		c.JSON(audioErrorStatus(err), gin.H{"error": err.Error()})
+		return
 	}
 
-	for _, allowed := range allowedOrigins {
-		allowed = strings.TrimSpace(allowed)
-
-		if allowed == "*" {
-			return true
-		}
-
-		if allowed == origin {
-			fmt.Printf("Origin %s matches %s\n", origin, allowed)
-			return true
-		}
-	}
-
-	fmt.Printf("Origin %s not found in allowed origins\n", origin)
-	return false
-}
-
-func originMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		origin := c.Request.Header.Get("Origin")
-		fmt.Printf("\n=== CORS Debug ===\n")
-		fmt.Printf("Received origin: %s\n", origin)
-		fmt.Printf("Complete headers: %+v\n", c.Request.Header)
-		fmt.Printf("Allowed origins: %v\n", allowedOrigins)
-		fmt.Printf("=================\n")
-
-		if origin == "" {
-			origin = c.Request.Header.Get("Referer")
-			fmt.Printf("Empty origin, using Referer: %s\n", origin)
-		}
-
-		if !validateOrigin(origin) {
-			fmt.Printf("❌ Origin rejected: %s\n", origin)
-			c.JSON(http.StatusForbidden, gin.H{"error": "Origin not allowed"})
-			c.Abort()
-			return
-		}
-
-		fmt.Printf("✅ Origin accepted: %s\n", origin)
-		c.Next()
-	}
+	filename := fmt.Sprintf("audio.%s", info.Ext)
+	c.Header("Content-Type", info.MIME)
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Header("X-Audio-Duration", strconv.Itoa(duration))
+	c.Header("X-Audio-Format", info.Key)
+	c.Header("Content-Length", strconv.Itoa(len(convertedData)))
+	c.Data(http.StatusOK, info.MIME, convertedData)
 }
 
 func transcribeOnly(c *gin.Context) {
@@ -838,22 +630,24 @@ func transcribeOnly(c *gin.Context) {
 		return
 	}
 
-	inputData, err := getInputData(c)
+	inputPath, cleanup, err := saveInput(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(inputErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
+	defer cleanup()
 
 	// Converter para ogg primeiro
-	convertedData, _, err := convertAudio(inputData, "ogg")
+	ctx := c.Request.Context()
+	convertedData, _, info, err := convertAudio(ctx, inputPath, "ogg")
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(audioErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
 	// Pega o idioma da requisição ou usa vazio para usar o padrão do .env
 	language := c.DefaultPostForm("language", "")
-	transcription, err := transcribeAudio(convertedData, language)
+	transcription, err := transcribeAudio(ctx, convertedData, "audio."+info.Ext, language)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -869,17 +663,19 @@ func processVideo(c *gin.Context) {
 		return
 	}
 
-	inputData, err := getInputData(c)
+	inputPath, cleanup, err := saveInput(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(inputErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
+	defer cleanup()
 
 	format := c.DefaultPostForm("format", "mp4")
+	ctx := c.Request.Context()
 
-	convertedData, duration, err := convertVideo(inputData, format)
+	convertedData, duration, err := convertVideo(ctx, inputPath, format)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(audioErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
@@ -890,7 +686,7 @@ func processVideo(c *gin.Context) {
 
 	// Handle S3 upload if enabled
 	if enableS3Storage {
-		url, err := uploadToS3(convertedData, format, "video")
+		url, err := uploadToS3(ctx, convertedData, format, "video")
 		if err != nil {
 			fmt.Printf("Error uploading to S3: %v\n", err)
 			// Fallback to base64 if S3 upload fails
@@ -910,17 +706,19 @@ func processImage(c *gin.Context) {
 		return
 	}
 
-	inputData, err := getInputData(c)
+	inputPath, cleanup, err := saveInput(c)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(inputErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
+	defer cleanup()
 
 	format := c.DefaultPostForm("format", "jpg")
+	ctx := c.Request.Context()
 
-	convertedData, err := convertImage(inputData, format)
+	convertedData, err := convertImage(ctx, inputPath, format)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(audioErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
@@ -930,7 +728,7 @@ func processImage(c *gin.Context) {
 
 	// Handle S3 upload if enabled
 	if enableS3Storage {
-		url, err := uploadToS3(convertedData, format, "image")
+		url, err := uploadToS3(ctx, convertedData, format, "image")
 		if err != nil {
 			fmt.Printf("Error uploading to S3: %v\n", err)
 			// Fallback to base64 if S3 upload fails
@@ -945,13 +743,9 @@ func processImage(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
-func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-
+func newRouter() *gin.Engine {
 	router := gin.Default()
+	router.MaxMultipartMemory = multipartMemory
 
 	config := cors.DefaultConfig()
 	config.AllowOrigins = allowedOrigins
@@ -960,12 +754,71 @@ func main() {
 	config.AllowCredentials = true
 
 	router.Use(cors.New(config))
-	router.Use(originMiddleware())
+	router.Use(limitBody())
 
 	router.POST("/process-audio", processAudio)
+	router.POST("/process-audio/binary", processAudioBinary)
 	router.POST("/process-video", processVideo)
 	router.POST("/process-image", processImage)
 	router.POST("/transcribe", transcribeOnly)
 
-	router.Run(":" + port)
+	return router
+}
+
+func main() {
+	loadConfig()
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	// Sem WriteTimeout: cortaria conversões longas. O limite delas é o
+	// FFMPEG_TIMEOUT.
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           newRouter(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	// SIGTERM chega quando o cluster tira o pod (scale down, deploy).
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	if err := serve(ctx, srv, shutdownTimeout); err != nil {
+		fmt.Printf("Server error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// serve atende até ctx acabar e então desliga de forma graciosa: para de
+// aceitar conexões e espera as conversões em andamento por até timeout.
+// Passado o prazo, fecha as conexões que sobraram; o ctx dessas requisições é
+// cancelado e o ffmpeg delas morre junto.
+func serve(ctx context.Context, srv *http.Server, timeout time.Duration) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+	}
+
+	fmt.Printf("Shutting down, waiting up to %s for requests in progress\n", timeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		fmt.Printf("Shutdown timed out, closing remaining connections: %v\n", err)
+		srv.Close()
+		return nil
+	}
+	fmt.Println("Shutdown complete")
+	return nil
 }

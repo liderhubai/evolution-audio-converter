@@ -1,3 +1,7 @@
 main
-
 .env
+.git
+.DS_Store
+docs
+*.md
+*_test.go
