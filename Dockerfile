@@ -1,29 +1,29 @@
-# Usar uma imagem base do Go
-FROM golang:1.22-alpine
+# Build: compila um binário estático. O toolchain do Go não vai para a imagem final.
+FROM golang:1.22-alpine AS build
 
-# Instalar ffmpeg
-RUN apk update && apk add --no-cache ffmpeg
+WORKDIR /src
 
-# Definir o diretório de trabalho no container
-WORKDIR /app
-
-# Copiar os arquivos go.mod e go.sum para o diretório de trabalho
 COPY go.mod go.sum ./
-
-# Baixar as dependências
 RUN go mod download
 
-# Copiar o código-fonte para o container
-COPY . .
+COPY *.go ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/main .
 
-# Compilar o binário do Go
-RUN go build -o main .
+# Runtime: só o binário e o ffmpeg. Mesma versão do Alpine da imagem
+# golang:1.22-alpine, para não mudar a versão do ffmpeg.
+FROM alpine:3.21
 
-# Definir a variável de ambiente para a porta
-ENV PORT=4040
+RUN apk add --no-cache ffmpeg ca-certificates \
+    && adduser -D -H -u 10001 app
 
-# Expor a porta definida
+WORKDIR /app
+COPY --from=build /out/main /app/main
+
+ENV PORT=4040 \
+    GIN_MODE=release
+
+USER app
+
 EXPOSE ${PORT}
 
-# Comando para rodar o servidor
 CMD ["./main"]

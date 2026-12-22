@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -35,14 +36,25 @@ func makeM4A(t *testing.T, seconds string, faststart bool) []byte {
 	return data
 }
 
+// writeFixture grava o fixture num arquivo, como o saveInput faz com a entrada.
+func writeFixture(t *testing.T, data []byte) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestConvertAudio_M4AWithMoovAtEnd(t *testing.T) {
 	data := makeM4A(t, "8", false)
 	if bytes.Index(data, []byte("moov")) < bytes.Index(data, []byte("mdat")) {
 		t.Fatal("fixture deveria ter o moov depois do mdat")
 	}
 
+	input := writeFixture(t, data)
 	for _, format := range []string{"ogg", "mp4"} {
-		out, duration, _, err := convertAudio(data, format)
+		out, duration, _, err := convertAudio(context.Background(), input, format)
 		if err != nil {
 			t.Fatalf("format %s: %v", format, err)
 		}
@@ -56,7 +68,7 @@ func TestConvertAudio_M4AWithMoovAtEnd(t *testing.T) {
 }
 
 func TestConvertAudio_M4AFaststart(t *testing.T) {
-	out, duration, _, err := convertAudio(makeM4A(t, "3", true), "ogg")
+	out, duration, _, err := convertAudio(context.Background(), writeFixture(t, makeM4A(t, "3", true)), "ogg")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +87,7 @@ func TestConvertAudio_InvalidInputIs422(t *testing.T) {
 		"truncado": makeM4A(t, "4", false)[:2000],
 	}
 	for name, data := range cases {
-		_, _, _, err := convertAudio(data, "ogg")
+		_, _, _, err := convertAudio(context.Background(), writeFixture(t, data), "ogg")
 		if !errors.Is(err, errInvalidAudio) {
 			t.Fatalf("%s: erro = %v, quer errInvalidAudio", name, err)
 		}

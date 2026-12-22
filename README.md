@@ -59,6 +59,17 @@ PORT=4040
 API_KEY=your_secret_api_key_here
 ```
 
+#### Limits (optional)
+
+```env
+FFMPEG_MAX_CONCURRENCY=2  # FFmpeg processes running at once per instance. Default: the container CPU limit (cgroup), or the number of CPUs. 0 = unlimited
+FFMPEG_TIMEOUT=120s       # Max time to wait for a free slot, and max time for one conversion
+FETCH_TIMEOUT=15s         # Max time to download the `url` input
+MAX_INPUT_MB=20           # Max input size (file, base64 or url)
+```
+
+Requests over `FFMPEG_MAX_CONCURRENCY` wait in a queue instead of failing, so the CPU stays busy and an autoscaler still sees the load.
+
 #### Transcription Configuration
 
 ```env
@@ -400,6 +411,8 @@ With S3 storage enabled:
   - `400`: malformed request (no `file`, `base64` or `url`; unsupported `format`).
   - `422`: the input is not audio FFmpeg can decode (corrupt, truncated, not audio). Retrying the same file gives the same result.
   - `502`: the `url` could not be downloaded (network error or non-2xx). Worth retrying.
+  - `413`: the input is larger than `MAX_INPUT_MB`.
+  - `504`: the conversion, or the wait for a free FFmpeg slot, took longer than `FFMPEG_TIMEOUT`. Worth retrying.
   - `500`: anything else (FFmpeg killed, disk error). Worth retrying.
 - Audio input is written to a temporary file before FFmpeg reads it, so MP4/M4A with the `moov` atom at the end (Android `MediaRecorder`) converts. Read through a pipe, FFmpeg exits 0 with an empty output.
 - Comprehensive error messages with FFmpeg details
@@ -408,10 +421,11 @@ With S3 storage enabled:
 
 ## Performance Optimizations
 
-- **Temporary Files**: Uses temporary files for video processing to handle complex formats
-- **Buffer Pool**: Reuses buffers to reduce memory allocation
-- **FFmpeg Optimization**: Configured with optimal parameters for each media type
-- **Concurrent Processing**: Handles multiple requests simultaneously
+- **Streaming input**: the input (file, base64 or url) is streamed to a temporary file, never held whole in memory
+- **Bounded FFmpeg**: at most `FFMPEG_MAX_CONCURRENCY` FFmpeg processes per instance; the rest wait in a queue
+- **Timeouts**: FFmpeg is killed after `FFMPEG_TIMEOUT` or when the client disconnects
+- **Fast video presets**: x264 `veryfast`; VP9 with `-row-mt 1 -cpu-used 5`
+- **Parallel post-processing**: S3 upload and transcription run at the same time
 
 ## Troubleshooting
 

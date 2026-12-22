@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,68 +28,56 @@ var ffmpegTimeRe = regexp.MustCompile(`time=(\S+)`)
 
 var hmsRe = regexp.MustCompile(`^(\d+):(\d+):(\d+(?:\.\d+)?)$`)
 
-// convertAudio converte o áudio para o formato pedido e devolve a duração em
-// segundos.
+// convertAudio converte o áudio em inputPath para o formato pedido e devolve a
+// duração em segundos.
 //
-// A entrada vai para um arquivo temporário, não para `pipe:0`. O M4A gravado
-// no Android (MediaRecorder) guarda o índice (`moov`) no fim do arquivo. Por
-// pipe o ffmpeg acha o índice mas não volta para ler o áudio: avisa
-// "partial file", sai com código 0 e escreve uma saída vazia.
-func convertAudio(inputData []byte, format string) ([]byte, int, audioFormatInfo, error) {
+// A entrada é um arquivo, não `pipe:0`. O M4A gravado no Android
+// (MediaRecorder) guarda o índice (`moov`) no fim do arquivo. Por pipe o
+// ffmpeg acha o índice mas não volta para ler o áudio: avisa "partial file",
+// sai com código 0 e escreve uma saída vazia.
+func convertAudio(ctx context.Context, inputPath string, format string) ([]byte, int, audioFormatInfo, error) {
 	info, err := resolveAudioFormat(format)
 	if err != nil {
 		return nil, 0, audioFormatInfo{}, err
 	}
-	if len(inputData) == 0 {
+	st, err := os.Stat(inputPath)
+	if err != nil {
+		return nil, 0, info, fmt.Errorf("error reading input file: %v", err)
+	}
+	if st.Size() == 0 {
 		return nil, 0, info, fmt.Errorf("%w: empty input", errInvalidAudio)
 	}
 
-	input, err := os.CreateTemp("", "audio-input-*")
-	if err != nil {
-		return nil, 0, info, fmt.Errorf("error creating temp input file: %v", err)
-	}
-	defer os.Remove(input.Name())
-	if _, err := input.Write(inputData); err != nil {
-		input.Close()
-		return nil, 0, info, fmt.Errorf("error writing temp input file: %v", err)
-	}
-	if err := input.Close(); err != nil {
-		return nil, 0, info, fmt.Errorf("error closing temp input file: %v", err)
-	}
-
-	args := []string{"-hide_banner", "-nostdin", "-i", input.Name()}
+	args := []string{"-hide_banner", "-nostdin", "-i", inputPath}
 	args = append(args, info.FFmpegArgs...)
 	args = append(args, "pipe:1")
-	cmd := exec.Command("ffmpeg", args...)
 
-	outBuffer := bufferPool.Get().(*bytes.Buffer)
-	errBuffer := bufferPool.Get().(*bytes.Buffer)
-	defer bufferPool.Put(outBuffer)
-	defer bufferPool.Put(errBuffer)
-	outBuffer.Reset()
-	errBuffer.Reset()
-
-	cmd.Stdout = outBuffer
-	cmd.Stderr = errBuffer
-
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		// O ffmpeg terminou sozinho com erro: o arquivo é o problema. Morto por
-		// sinal (memória, deploy) é transitório e segue como 500.
-		if errors.As(err, &exitErr) && exitErr.Exited() {
-			return nil, 0, info, fmt.Errorf("%w: %v, details: %s", errInvalidAudio, err, stderrTail(errBuffer.String()))
-		}
-		return nil, 0, info, fmt.Errorf("error during conversion: %v, details: %s", err, stderrTail(errBuffer.String()))
+	var out bytes.Buffer
+	stderr, err := runFFmpeg(ctx, args, &out)
+	if err != nil {
+		return nil, 0, info, ffmpegFailure(err, stderr)
 	}
 
-	seconds, ok := parseFFmpegDuration(errBuffer.String())
+	seconds, ok := parseFFmpegDuration(stderr)
 	if !ok {
-		return nil, 0, info, fmt.Errorf("%w: no audio decoded, details: %s", errInvalidAudio, stderrTail(errBuffer.String()))
+		return nil, 0, info, fmt.Errorf("%w: no audio decoded, details: %s", errInvalidAudio, stderrTail(stderr))
 	}
+	return out.Bytes(), int(seconds), info, nil
+}
 
-	convertedData := make([]byte, outBuffer.Len())
-	copy(convertedData, outBuffer.Bytes())
-	return convertedData, int(seconds), info, nil
+// ffmpegFailure classifica um erro do runFFmpeg. O ffmpeg terminou sozinho com
+// erro: o arquivo é o problema (422). Morto por sinal (memória, deploy) é
+// transitório e segue como 500. Timeout e cliente desconectado já vêm
+// marcados.
+func ffmpegFailure(err error, stderr string) error {
+	if errors.Is(err, errConversionTimeout) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.Exited() {
+		return fmt.Errorf("%w: %v, details: %s", errInvalidAudio, err, stderrTail(stderr))
+	}
+	return fmt.Errorf("error during conversion: %v, details: %s", err, stderrTail(stderr))
 }
 
 // parseFFmpegDuration lê o último `time=` do stderr. Sem `time=`, com `N/A`
@@ -114,6 +103,12 @@ func audioErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, errSourceFetch):
 		return http.StatusBadGateway
+	case errors.Is(err, errInputTooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, errConversionTimeout):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, context.Canceled):
+		return statusClientClosedRequest
 	case errors.Is(err, errInvalidAudio):
 		return http.StatusUnprocessableEntity
 	case strings.Contains(err.Error(), "unsupported format"),
