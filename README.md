@@ -66,9 +66,12 @@ FFMPEG_MAX_CONCURRENCY=2  # FFmpeg processes running at once per instance. Defau
 FFMPEG_TIMEOUT=120s       # Max time to wait for a free slot, and max time for one conversion
 FETCH_TIMEOUT=15s         # Max time to download the `url` input
 MAX_INPUT_MB=20           # Max input size (file, base64 or url)
+SHUTDOWN_TIMEOUT=30s      # On SIGTERM, how long to wait for requests in progress before closing them
 ```
 
 Requests over `FFMPEG_MAX_CONCURRENCY` wait in a queue instead of failing, so the CPU stays busy and an autoscaler still sees the load.
+
+On `SIGTERM` (pod removed on scale down or deploy) the server stops accepting connections and lets the conversions in progress finish, for up to `SHUTDOWN_TIMEOUT`. On Kubernetes, keep `terminationGracePeriodSeconds` above it (the default, 30s, is the same value, so raise one or lower the other).
 
 #### Transcription Configuration
 
